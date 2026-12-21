@@ -1,0 +1,130 @@
+@import "tailwindcss";
+
+/* Apple-style system palette. `stone-*` is remapped to Apple's neutral grays so every
+   existing utility (text-stone-500, bg-stone-100 …) picks up the new look at once. */
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro", system-ui, "Segoe UI Variable Text", "Segoe UI", Roboto, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, "Segoe UI Variable Display", "Segoe UI", Roboto, sans-serif;
+
+  --color-stone-50: #f9f9fb;
+  --color-stone-100: #f2f2f7;
+  --color-stone-200: #e5e5ea;
+  --color-stone-300: #d1d1d6;
+  --color-stone-400: #aeaeb2;
+  --color-stone-500: #6e6e73;
+  --color-stone-600: #5a5a5f;
+  --color-stone-700: #3a3a3c;
+  --color-stone-800: #2c2c2e;
+  --color-stone-900: #1c1c1e;
+
+  --color-brand-50: #eafaf0;
+  --color-brand-100: #d3f5de;
+  --color-brand-400: #5dd47c;
+  --color-brand-500: #34c759;
+  --color-brand-600: #248a3d;
+  --color-brand-700: #1b6b30;
+
+  --color-protein: #007aff;
+  --color-carbs: #ff9500;
+  --color-fat: #ff2d55;
+  --color-fiber: #af52de;
+
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1); /* critically-damped feel, no overshoot */
+  --animate-enter: enter 380ms var(--ease-spring) both;
+  --animate-toast: toast 420ms var(--ease-spring) both;
+
+  @keyframes enter {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes toast {
+    from { opacity: 0; transform: translateY(16px) scale(0.96); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+@layer base {
+  html { -webkit-tap-highlight-color: transparent; }
+  body {
+    @apply bg-stone-100 text-stone-900 antialiased;
+    font-feature-settings: "cv11", "ss01";
+    letter-spacing: -0.006em;
+  }
+  h1, h2, h3 { font-family: var(--font-display); }
+  button { touch-action: manipulation; }
+  ::placeholder { color: var(--color-stone-400); }
+  :focus-visible { outline: 3px solid color-mix(in srgb, var(--color-protein) 45%, transparent); outline-offset: 2px; }
+}
+
+/* ---- surfaces */
+@utility card {
+  @apply rounded-[1.25rem] bg-white;
+  box-shadow: 0 0.5px 1px rgb(0 0 0 / 0.05), 0 6px 24px -8px rgb(0 0 0 / 0.08);
+}
+@utility glass {
+  background: rgb(255 255 255 / 0.72);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+@utility hairline-b { box-shadow: inset 0 -0.5px 0 rgb(0 0 0 / 0.12); }
+@utility hairline-t { box-shadow: inset 0 0.5px 0 rgb(0 0 0 / 0.12); }
+
+/* ---- type */
+@utility large-title {
+  font-family: var(--font-display);
+  @apply text-[2rem] leading-[1.1] font-bold md:text-[2.25rem];
+  letter-spacing: -0.025em;
+}
+@utility section-title {
+  font-family: var(--font-display);
+  @apply text-[1.0625rem] leading-snug font-semibold;
+  letter-spacing: -0.015em;
+}
+
+/* ---- controls: feedback on press, instantly */
+@utility btn {
+  @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-full px-4 py-2 text-[0.9375rem] font-semibold select-none;
+  transition: transform 120ms ease-out, background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+  &:active:not(:disabled) { transform: scale(0.96); }
+  &:disabled { @apply cursor-not-allowed opacity-40; }
+}
+@utility btn-primary { @apply btn bg-brand-600 text-white hover:bg-brand-700; }
+@utility btn-ghost { @apply btn text-stone-700 hover:bg-stone-200/70 active:bg-stone-200; }
+@utility btn-outline { @apply btn bg-stone-100 text-stone-800 hover:bg-stone-200; }
+@utility pressable {
+  transition: transform 120ms ease-out, background-color 150ms ease;
+  &:active:not(:disabled) { transform: scale(0.97); }
+}
+@utility input {
+  @apply w-full rounded-xl border border-transparent bg-stone-100 px-3.5 py-2.5 text-[0.9375rem] text-stone-900 outline-none;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  &:focus { @apply border-brand-500 bg-white; box-shadow: 0 0 0 4px rgb(52 199 89 / 0.18); }
+}
+@utility label { @apply mb-1.5 block text-[0.8125rem] font-medium text-stone-500; }
+
+/* ---- accessibility preferences */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .glass { background: #fff !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+}
+@media (prefers-contrast: more) {
+  .card { box-shadow: 0 0 0 1px var(--color-stone-400); }
+  .input { border-color: var(--color-stone-400); }
+}
+
+/* ---- charts */
+.recharts-default-tooltip {
+  border: none !important;
+  border-radius: 12px !important;
+  padding: 8px 12px !important;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.14), 0 0 0 0.5px rgb(0 0 0 / 0.06);
+  font-size: 13px;
+}
+.recharts-cartesian-axis-tick-value { fill: var(--color-stone-500); font-size: 11px; }
+.recharts-legend-item-text { color: var(--color-stone-600) !important; font-size: 13px; }
