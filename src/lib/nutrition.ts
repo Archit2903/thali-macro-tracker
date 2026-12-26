@@ -7,12 +7,15 @@ export type Food = {
   aliases: string[];
   category: string | null;
   diet: string | null;
-  calories: number; // per 100 g
+  calories: number; // per 100 g (or ml)
   protein: number;
   carbs: number;
   fat: number;
   fiber: number | null;
+  unit: "g" | "ml"; // nutrients are per 100 of this unit
   servings: Serving[];
+  source: "search" | "photo" | "label"; // where it came from: AI search, a meal photo or a scanned label
+  verified: boolean; // from a label, or corrected by the user
 };
 
 export type Macros = { calories: number; protein: number; carbs: number; fat: number; fiber: number };

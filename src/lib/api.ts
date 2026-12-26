@@ -1,5 +1,5 @@
 import { supabase } from "./supabase";
-import type { Food, Goals, LogEntry, Macros, MacrosN, Meal } from "./nutrition";
+import type { Food, Goals, LogEntry, MacrosN, Meal, Serving } from "./nutrition";
 import { DEFAULT_GOALS } from "./nutrition";
 
 const num = <T extends Record<string, unknown>>(row: T, keys: string[]) => {
@@ -13,12 +13,35 @@ function normalizeFood(row: Record<string, unknown>): Food {
   return num(row, MACRO_KEYS) as unknown as Food;
 }
 
-// ---------- Foods (nutrient DB) ----------
+// ---------- Foods (the library built from Gemini results and scanned labels) ----------
 export async function searchFoods(q: string, limit = 15): Promise<Food[]> {
   if (!q.trim()) return [];
   const { data, error } = await supabase.rpc("search_foods", { q, lim: limit });
   if (error) throw error;
   return (data ?? []).map(normalizeFood);
+}
+
+/** Ask Gemini for a food that isn't in the library. The function saves the answer, so next time the search finds it. */
+export async function findFoodWithAI(query: string, ingredient = false): Promise<Food> {
+  const data = await invokeVision({ mode: "search", query, ingredient });
+  return normalizeFood(data.food);
+}
+
+/** Store the user's own numbers for a food, so they are used from now on. */
+export async function saveCorrection(f: Food) {
+  const { calories, protein, carbs, fat, fiber } = f;
+  const { error } = await supabase
+    .from("foods")
+    .update({ calories, protein, carbs, fat, fiber, verified: true, updated_at: new Date().toISOString() })
+    .eq("id", f.id);
+  if (error) throw error;
+}
+
+/** Add a scanned label to the library (or update the food with the same name). Returns its id. */
+export async function saveLabelFood(f: MacrosN & { name: string; unit: "g" | "ml"; servings: Serving[] }): Promise<string> {
+  const { data, error } = await supabase.rpc("save_food", { p: { ...f, source: "label", verified: true }, mode: "replace" });
+  if (error) throw error;
+  return data[0].id;
 }
 
 // ---------- Food log ----------
@@ -146,19 +169,20 @@ export async function deleteRecipe(id: string) {
   if (error) throw error;
 }
 
-// ---------- Photo detection (Gemini via Edge Function) ----------
+// ---------- Gemini via Edge Function ----------
 export type DetectedItem = {
   name: string;
   search_terms: string[];
   quantity_description: string | null;
   estimated_grams: number;
   confidence: number | null;
+  food: Food | null; // already saved in the library
 };
 
 /** Calls the Gemini edge function, with a client-side timeout and readable errors. */
 async function invokeVision(body: Record<string, unknown>) {
   const timeout = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error("Gemini took too long (over 75 s). It may be overloaded — try again, or use Search foods.")), 75_000),
+    setTimeout(() => reject(new Error("Gemini took too long (over 75 s). It may be overloaded — please try again.")), 75_000),
   );
   const { data, error } = await Promise.race([
     supabase.functions.invoke("detect-food", { body }),
@@ -181,7 +205,7 @@ async function invokeVision(body: Record<string, unknown>) {
 
 export async function detectFoods(imageBase64: string, mimeType: string): Promise<DetectedItem[]> {
   const data = await invokeVision({ image: imageBase64, mimeType, mode: "meal" });
-  return data.items as DetectedItem[];
+  return (data.items as DetectedItem[]).map((i) => ({ ...i, food: i.food && normalizeFood(i.food as unknown as Record<string, unknown>) }));
 }
 
 // ---------- Nutrition label OCR ----------
@@ -203,13 +227,8 @@ export async function readLabel(imageBase64: string, mimeType: string): Promise<
   return data.label as LabelReading;
 }
 
-/** Best DB matches for a detected dish: tries the name, then each alternative term. */
+/** The food saved for a detected dish, followed by similar ones already in the library. */
 export async function matchDetected(item: DetectedItem): Promise<Food[]> {
-  const seen = new Map<string, Food>();
-  for (const term of [item.name, ...item.search_terms]) {
-    const res = await searchFoods(term, 6);
-    for (const f of res) if (!seen.has(f.id)) seen.set(f.id, f);
-    if (seen.size >= 6) break;
-  }
-  return [...seen.values()].slice(0, 8);
+  const similar = await searchFoods(item.name, 6);
+  return item.food ? [item.food, ...similar.filter((f) => f.id !== item.food!.id)] : similar;
 }

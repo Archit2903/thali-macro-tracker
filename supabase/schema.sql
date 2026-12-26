@@ -1,34 +1,43 @@
 -- Thali — database schema (Supabase / Postgres 17)
--- Run once in the Supabase SQL editor of a fresh project, then load your nutrient data into `foods`.
+-- Run once in the Supabase SQL editor of a fresh project. `foods` starts empty and fills itself as you use the app.
 
 create extension if not exists pg_trgm with schema extensions;
+create extension if not exists fuzzystrmatch with schema extensions;
 
 -- Immutable helper so the generated search column is allowed
 create or replace function public.arr_text(text[]) returns text
 language sql immutable parallel safe set search_path = '' as $$ select array_to_string($1, ' ') $$;
 
--- ------------------------------------------------------------------ nutrient reference DB
--- All nutrient values are per 100 g. fiber is NULL when the source has no value (shown as "n/a").
+-- ------------------------------------------------------------------ food library
+-- Grows by itself: every Gemini result (search or meal photo) and every named label is stored here and reused.
+-- Nutrients are per 100 g (or 100 ml). fiber is NULL when unknown (shown as "n/a").
 create table public.foods (
-  id text primary key,
-  name text not null,
+  id text primary key default gen_random_uuid()::text,
+  name text not null check (length(btrim(name)) between 1 and 120),
+  name_key text generated always as (lower(btrim(regexp_replace(name, '\s+', ' ', 'g')))) stored unique,
   hindi_name text,
-  aliases text[] not null default '{}',
+  aliases text[] not null default '{}',        -- other names and spellings, including what was typed
   category text,
-  diet text,                                   -- 'veg' | 'non-veg'
-  calories numeric not null default 0,
-  protein numeric not null default 0,
-  carbs numeric not null default 0,
-  fat numeric not null default 0,
-  fiber numeric,
-  servings jsonb not null default '[]',        -- [{id, label, amount}] e.g. {"id":"bowl","label":"1 bowl (150 g)","amount":150}
+  diet text,                                   -- 'veg' | 'egg' | 'non-veg'
+  unit text not null default 'g' check (unit in ('g','ml')),
+  calories numeric not null default 0 check (calories >= 0),
+  protein numeric not null default 0 check (protein >= 0),
+  carbs numeric not null default 0 check (carbs >= 0),
+  fat numeric not null default 0 check (fat >= 0),
+  fiber numeric check (fiber >= 0),
+  servings jsonb not null default '[]',        -- [{id, label, amount}] e.g. {"id":"s1","label":"1 cup (150 ml)","amount":150}
+  source text not null check (source in ('search','photo','label')),
+  verified boolean not null default false,     -- from a label, or corrected by the user
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
   search_text text generated always as (
     lower(name || ' ' || coalesce(hindi_name,'') || ' ' || public.arr_text(aliases))
   ) stored
 );
-create index foods_search_trgm on public.foods using gin (search_text extensions.gin_trgm_ops);
 alter table public.foods enable row level security;
-create policy "foods readable" on public.foods for select to anon, authenticated using (true);
+create policy "foods read" on public.foods for select to anon, authenticated using (true);
+create policy "foods add" on public.foods for insert to anon, authenticated with check (true);
+create policy "foods correct" on public.foods for update to anon, authenticated using (true) with check (true);
 
 -- ------------------------------------------------------------------ goals (single-user)
 create table public.settings (
@@ -115,39 +124,115 @@ left join public.recipe_ingredients i on i.recipe_id = r.id
 left join public.foods f on f.id = i.food_id
 group by r.id;
 
--- ------------------------------------------------------------------ fuzzy search
--- Ranking: exact name > whole phrase > all words (any order) > most words > trigram similarity > shorter name.
+-- ------------------------------------------------------------------ typo-tolerant search
+-- How well a typed word matches a food word: exact > starts with > contains > small typo > sounds alike.
+create or replace function public.word_score(q text, w text)
+returns real language sql immutable parallel safe
+set search_path = extensions, pg_catalog
+as $$
+  select case
+    when q = w then 1.0
+    when length(q) >= 2 and starts_with(w, q) then 0.9
+    when length(w) >= 3 and starts_with(q, w) and length(q) - length(w) <= 2 then 0.75
+    when length(q) >= 4 and position(q in w) > 0 then 0.7
+    when length(q) > 40 or length(w) > 40 then 0
+    -- a missing middle letter in a short word: "ot" = oat, "dl" = dal
+    when length(q) = 2 and length(w) = 3 and left(q,1) = left(w,1) and right(q,1) = right(w,1) then 0.55
+    when length(q) >= 3 and left(q,1) = left(w,1)
+      and levenshtein(q, w) <= (case when length(q) <= 5 then 1 else 2 end) then 0.6
+    when length(q) >= 5 and levenshtein(q, w) <= 1 then 0.57
+    when length(q) >= 3 and left(q,1) = left(w,1) and length(dmetaphone(q)) >= 2
+      and dmetaphone(q) = dmetaphone(w) and levenshtein(q, w) <= greatest(2, length(w) / 2) then 0.55
+    when length(q) >= 6 and levenshtein(q, left(w, length(q))) <= 1 then 0.55
+    else 0 end::real
+$$;
+
 create or replace function public.search_foods(q text, lim int default 15)
-returns setof public.foods
-language sql stable
+returns setof public.foods language sql stable
 set search_path = public, extensions
 as $$
-  with t as (
-    select lower(trim(q)) as s,
-           array(select w from unnest(regexp_split_to_array(lower(trim(q)), '\s+')) w where length(w) > 2) as words
+  with raw as (
+    select w from regexp_split_to_table(lower(q), '[^[:alnum:]]+') w where w <> ''
   ),
-  c as (
-    select f.*, t.s as s,
-      (f.search_text like '%' || t.s || '%') as phrase,
-      coalesce((select bool_and(f.search_text like '%' || w || '%') from unnest(t.words) w), false) as all_words,
-      (select count(*) from unnest(t.words) w where f.search_text like '%' || w || '%') as hits
-    from public.foods f, t
-    where length(t.s) > 0 and (
-      f.search_text like '%' || t.s || '%'
-      or t.s <% f.search_text
-      or exists (select 1 from unnest(t.words) w where f.search_text like '%' || w || '%')
-    )
+  words as (
+    select distinct w from raw
+    where (length(w) > 1 and w not in ('with','and','of','the','in'))
+       or not exists (select 1 from raw r2 where length(r2.w) > 1 and r2.w not in ('with','and','of','the','in'))
+  ),
+  full_q as (select lower(btrim(regexp_replace(q, '\s+', ' ', 'g'))) as s, (select string_agg(w, '') from raw) as compact),
+  scored as (
+    select f.id,
+      greatest(
+        (select avg(best) from (
+          select max(public.word_score(words.w, fw)) as best
+          from words cross join regexp_split_to_table(f.search_text, '[^[:alnum:]]+') fw
+          where fw <> '' group by words.w) b),
+        case when length(full_q.compact) >= 4
+          and regexp_replace(f.search_text, '[^[:alnum:]]+', '', 'g') like '%' || full_q.compact || '%' then 0.85 else 0 end,
+        -- whole name with spaces ignored: "supr you" = SuperYou
+        case when length(full_q.compact) between 6 and 60 and length(f.name_key) <= 60
+          and extensions.levenshtein(full_q.compact, regexp_replace(f.name_key, '[^[:alnum:]]+', '', 'g'))
+              <= (case when length(full_q.compact) < 9 then 1 else 2 end) then 0.6 else 0 end
+      ) as score,
+      f.name_key = full_q.s as exact_name,
+      full_q.s = any (f.aliases) as exact_alias,
+      extensions.similarity(full_q.s, f.name_key) as sim
+    from public.foods f, full_q
+    where full_q.compact is not null
   )
-  select id, name, hindi_name, aliases, category, diet, calories, protein, carbs, fat, fiber, servings, search_text
-  from c
-  order by
-    (lower(name) = s) desc,
-    phrase desc,
-    all_words desc,
-    hits desc,
-    extensions.word_similarity(s, search_text) desc,
-    extensions.similarity(s, lower(name)) desc,
-    length(name) asc
+  select f.* from scored s join public.foods f on f.id = s.id
+  where s.score > 0.5 or s.exact_name or s.exact_alias
+  order by s.exact_name desc, s.exact_alias desc, s.score desc, s.sim desc, f.verified desc, length(f.name)
   limit least(greatest(lim,1),50);
 $$;
-grant execute on function public.search_foods(text,int) to anon, authenticated;
+
+-- ------------------------------------------------------------------ add to the library
+-- One row per name. mode: 'keep'    = an existing food wins (meal photos)
+--                         'refresh' = replaces an earlier AI estimate, never verified values (AI search)
+--                         'replace' = the new values win (scanned labels)
+create or replace function public.save_food(p jsonb, mode text default 'refresh')
+returns setof public.foods language plpgsql
+set search_path = public
+as $$
+declare
+  key text := lower(btrim(regexp_replace(p->>'name', '\s+', ' ', 'g')));
+  new_aliases text[];
+  hit public.foods;
+begin
+  if key is null or key = '' then raise exception 'A food needs a name'; end if;
+  if mode not in ('keep','refresh','replace') then raise exception 'Unknown mode %', mode; end if;
+  select coalesce(array_agg(distinct a), '{}') into new_aliases from (
+    select lower(btrim(x)) a from jsonb_array_elements_text(coalesce(p->'aliases','[]'::jsonb)) x) t
+    where a <> '' and a <> key and length(a) <= 60;
+
+  if mode = 'keep' then
+    select * into hit from public.foods f where f.name_key = key or key = any (f.aliases)
+      order by (f.name_key = key) desc, f.verified desc, f.created_at limit 1;
+    if found then return next hit; return; end if;
+  end if;
+
+  return query
+  insert into public.foods as f (name, hindi_name, aliases, category, diet, unit, calories, protein, carbs, fat, fiber, servings, source, verified)
+  values (btrim(p->>'name'), nullif(p->>'hindi_name',''), new_aliases, p->>'category', p->>'diet', coalesce(p->>'unit','g'),
+    coalesce((p->>'calories')::numeric,0), coalesce((p->>'protein')::numeric,0), coalesce((p->>'carbs')::numeric,0),
+    coalesce((p->>'fat')::numeric,0), (p->>'fiber')::numeric, coalesce(p->'servings','[]'::jsonb),
+    p->>'source', coalesce((p->>'verified')::boolean,false))
+  on conflict (name_key) do update set
+    aliases = (select coalesce(array_agg(distinct a), '{}') from unnest(f.aliases || excluded.aliases) a),
+    hindi_name = coalesce(f.hindi_name, excluded.hindi_name),
+    category = coalesce(f.category, excluded.category),
+    diet = coalesce(f.diet, excluded.diet),
+    unit = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.unit else f.unit end,
+    calories = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.calories else f.calories end,
+    protein = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.protein else f.protein end,
+    carbs = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.carbs else f.carbs end,
+    fat = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.fat else f.fat end,
+    fiber = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.fiber else f.fiber end,
+    servings = case when mode = 'replace' or (mode = 'refresh' and not f.verified) then excluded.servings else f.servings end,
+    source = case when mode = 'replace' then excluded.source else f.source end,
+    verified = f.verified or excluded.verified,
+    updated_at = now()
+  returning f.*;
+end $$;
+
+grant execute on function public.search_foods(text,int), public.save_food(jsonb,text) to anon, authenticated;

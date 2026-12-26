@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { Food, Meal } from "../lib/nutrition";
 import { fiberOrNull, fmt, forGrams, guessMeal, sum } from "../lib/nutrition";
 import type { DetectedItem } from "../lib/api";
-import { addLogs, detectFoods, matchDetected } from "../lib/api";
+import { addLogs, detectFoods, matchDetected, saveCorrection } from "../lib/api";
 import { fileToJpegBase64 } from "../lib/image";
 import LabelScan from "./LabelScan";
-import { DietDot, ErrorNote, FoodSearch, Icon, MacroPills, MealSelect, QuantityPicker, Segmented, Spinner, Toast, defaultGrams, defaultLabel } from "./ui";
+import NutrientFields from "./NutrientFields";
+import PhotoButtons from "./PhotoButtons";
+import { DietDot, ErrorNote, FoodSearch, Icon, MacroPills, MealSelect, QuantityPicker, Segmented, SourceTag, Spinner, Toast, defaultGrams, defaultLabel } from "./ui";
 
 type Mode = "photo" | "label" | "search";
 
@@ -13,11 +15,13 @@ export default function AddFood({ date, initialMeal, onLogged }: { date: string;
   const [mode, setMode] = useState<Mode>("photo");
   const [meal, setMeal] = useState<Meal>(initialMeal ?? guessMeal());
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number>(undefined);
 
   const logged = (msg: string) => {
     setToast(msg);
     onLogged();
-    setTimeout(() => setToast(null), 3500);
+    window.clearTimeout(toastTimer.current); // so an earlier message can't hide this one early
+    toastTimer.current = window.setTimeout(() => setToast(null), 3500);
   };
 
   return (
@@ -50,16 +54,18 @@ function SearchLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogge
   const [food, setFood] = useState<Food | null>(null);
   const [grams, setGrams] = useState(100);
   const [label, setLabel] = useState("100 g");
+  const [edited, setEdited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const pick = (f: Food) => { setFood(f); setGrams(defaultGrams(f)); setLabel(defaultLabel(f)); };
+  const pick = (f: Food) => { setFood(f); setEdited(false); setError(null); setGrams(defaultGrams(f)); setLabel(defaultLabel(f)); };
   const m = food ? forGrams(food, grams) : null;
 
   async function add() {
     if (!food || !m || grams <= 0) return;
     setBusy(true); setError(null);
     try {
+      if (edited) await saveCorrection(food);
       await addLogs([{ log_date: date, meal, source: "search", food_id: food.id, name: food.name, grams, quantity_label: label, ...m, fiber: fiberOrNull(food, m) }]);
       onLogged(`Added ${food.name} (${fmt(m.calories)} kcal)`);
       setFood(null);
@@ -75,22 +81,23 @@ function SearchLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogge
           <div className="flex items-start gap-2">
             <DietDot diet={food.diet} />
             <div className="flex-1">
-              <div className="section-title">{food.name}</div>
-              <div className="text-xs text-stone-500">
-                {food.hindi_name && `${food.hindi_name} · `}per 100 g: {fmt(food.calories)} kcal · P {fmt(food.protein, 1)} · C {fmt(food.carbs, 1)} · F {fmt(food.fat, 1)} · Fiber {food.fiber == null ? "n/a" : fmt(food.fiber, 1)}
-              </div>
+              <div className="flex flex-wrap items-center gap-2"><span className="section-title">{food.name}</span><SourceTag food={{ ...food, verified: food.verified || edited }} /></div>
+              <div className="text-xs text-stone-500">{fmt(food.calories)} kcal per 100 {food.unit}</div>
             </div>
             <button className="grid h-7 w-7 place-items-center rounded-full bg-stone-200/70 text-xs text-stone-500 hover:text-stone-800" onClick={() => setFood(null)} aria-label="Clear">✕</button>
           </div>
           <QuantityPicker key={food.id} food={food} grams={grams} onChange={(g, l) => { setGrams(g); setLabel(l); }} />
+          <NutrientFields food={food} grams={grams} onChange={(f) => { setFood(f); setEdited(true); }} />
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <MacroPills m={m} noFiber={food.fiber == null} />
-            <button className="btn-primary" onClick={add} disabled={busy || grams <= 0}>{busy && <Spinner />}Add to log</button>
+            <p className="min-w-0 flex-1 text-xs text-stone-500">
+              {edited ? "Your values will be saved for this food and used next time." : `Values are for ${label}. Tap a number to correct it.`}
+            </p>
+            <button className="btn-primary" onClick={add} disabled={busy || grams <= 0}>{busy && <Spinner />}Add {fmt(m.calories)} kcal</button>
           </div>
           <ErrorNote error={error} />
         </div>
       )}
-      {!food && <p className="px-1 text-[0.875rem] text-stone-500">Search by English or Hindi name, then pick a serving or enter exact grams.</p>}
+      {!food && <p className="px-1 text-[0.875rem] text-stone-500">Your saved foods come up first, even with typos. For anything new, AI finds the nutrients and saves them for next time.</p>}
     </div>
   );
 }
@@ -105,10 +112,11 @@ type Row = {
   grams: number;
   include: boolean;
   replacing: boolean;
+  editing: boolean; // nutrient fields open
+  edited: boolean; // nutrients changed by the user
 };
 
 function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged: (m: string) => void }) {
-  const fileRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [stage, setStage] = useState<"idle" | "detecting" | "matching" | "review">("idle");
   const [rows, setRows] = useState<Row[]>([]);
@@ -136,17 +144,16 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
       const matched = await Promise.all(items.map(matchDetected));
       setRows(items.map((d, i) => ({
         key: i, detected: d, candidates: matched[i], food: matched[i][0] ?? null,
-        grams: d.estimated_grams, include: matched[i].length > 0, replacing: matched[i].length === 0,
+        grams: d.estimated_grams, include: matched[i].length > 0, replacing: matched[i].length === 0, editing: false, edited: false,
       })));
       setStage("review");
     } catch (e) {
       setStage("idle");
       setError((e as Error).message);
-    } finally {
-      if (fileRef.current) fileRef.current.value = "";
     }
   }
 
+  const working = stage === "detecting" || stage === "matching";
   const update = (key: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
   const active = rows.filter((r) => r.include && r.food && r.grams > 0);
   const total = sum(active.map((r) => forGrams(r.food!, r.grams)));
@@ -154,6 +161,7 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
   async function logAll() {
     setSaving(true); setError(null);
     try {
+      await Promise.all(active.filter((r) => r.edited).map((r) => saveCorrection(r.food!)));
       await addLogs(active.map((r) => ({
         log_date: date, meal, source: "photo" as const, food_id: r.food!.id, name: r.food!.name, grams: r.grams,
         quantity_label: r.detected.quantity_description ? `${r.detected.quantity_description} (~${fmt(r.grams)} g)` : `${fmt(r.grams)} g`,
@@ -169,32 +177,32 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
   return (
     <div className="space-y-4">
       <div className="card p-5">
-        <input ref={fileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => onFile(e.target.files?.[0])} />
-        <div className="flex flex-col items-center gap-4 sm:flex-row">
-          <button
-            onClick={() => fileRef.current?.click()}
-            disabled={stage === "detecting" || stage === "matching"}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => { e.preventDefault(); onFile(e.dataTransfer.files?.[0]); }}
-            className="pressable relative flex h-48 w-full shrink-0 items-center justify-center overflow-hidden rounded-[1.1rem] bg-brand-50 text-brand-700 ring-1 ring-brand-100 ring-inset hover:bg-brand-100/70 sm:w-64"
-          >
-            {preview ? <img src={preview} alt="Meal" className="h-full w-full object-cover" /> : (
-              <div className="flex flex-col items-center text-center"><span className="grid h-14 w-14 place-items-center rounded-full bg-white text-brand-600 shadow-sm"><Icon name="camera" className="h-7 w-7" /></span><div className="mt-3 text-[0.9375rem] font-semibold">Take or upload a photo</div><div className="text-[0.8125rem] text-brand-700/70">or drop an image here</div></div>
-            )}
-            {(stage === "detecting" || stage === "matching") && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white/75 text-sm font-medium text-stone-700 backdrop-blur-md">
-                <Spinner className="h-6 w-6 text-brand-600" />
-                {stage === "detecting" ? `Gemini is identifying foods… ${elapsed}s` : "Looking up nutrients…"}
-                {stage === "detecting" && elapsed >= 15 && <span className="px-4 text-center text-xs font-normal text-stone-500">Gemini is busy — retrying with a backup model…</span>}
-              </div>
-            )}
-          </button>
+        <div className="flex flex-col items-center gap-5 sm:flex-row">
+          <div className="w-full shrink-0 space-y-3 sm:w-64">
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => { e.preventDefault(); if (!working) onFile(e.dataTransfer.files?.[0]); }}
+              className="relative flex h-44 w-full items-center justify-center overflow-hidden rounded-[1.1rem] bg-brand-50 text-brand-700 ring-1 ring-brand-100 ring-inset"
+            >
+              {preview ? <img src={preview} alt="Meal" className="h-full w-full object-cover" /> : (
+                <div className="flex flex-col items-center text-center"><span className="grid h-14 w-14 place-items-center rounded-full bg-white text-brand-600 shadow-sm"><Icon name="camera" className="h-7 w-7" /></span><div className="mt-3 text-[0.9375rem] font-semibold">Add a photo of your meal</div><div className="text-[0.8125rem] text-brand-700/70 pointer-coarse:hidden">or drop an image here</div></div>
+              )}
+              {working && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white/75 text-sm font-medium text-stone-700 backdrop-blur-md">
+                  <Spinner className="h-6 w-6 text-brand-600" />
+                  {stage === "detecting" ? `Gemini is identifying foods… ${elapsed}s` : "Checking your saved foods…"}
+                  {stage === "detecting" && elapsed >= 12 && <span className="px-4 text-center text-xs font-normal text-stone-500">Gemini is busy — also asking a backup model…</span>}
+                </div>
+              )}
+            </div>
+            <PhotoButtons onFile={onFile} disabled={working} />
+          </div>
           <div className="space-y-2 text-sm text-stone-600">
             <p className="section-title text-stone-900">How it works</p>
             <ol className="list-inside list-decimal space-y-1">
-              <li>Gemini identifies each dish and estimates its weight.</li>
-              <li>Each dish is matched against the 5,000-food Indian nutrient database.</li>
-              <li>Review matches & grams, then log them in one tap.</li>
+              <li>Gemini identifies each dish, its weight and its nutrients.</li>
+              <li>Dishes you already have use your saved values; new ones are saved.</li>
+              <li>Check the items and grams, then log them in one tap.</li>
             </ol>
             <p className="text-xs text-stone-400">Tip: shoot from above in good light, with the whole plate in frame.</p>
           </div>
@@ -207,8 +215,8 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
           <div className="mb-3 flex items-center justify-between">
             <h3 className="section-title">Detected {rows.length} item{rows.length !== 1 && "s"}</h3>
             <button className="btn-ghost text-xs" onClick={() => setRows((rs) => [...rs, {
-              key: Date.now(), detected: { name: "Added manually", search_terms: [], quantity_description: null, estimated_grams: 100, confidence: null },
-              candidates: [], food: null, grams: 100, include: true, replacing: true,
+              key: Date.now(), detected: { name: "Added manually", search_terms: [], quantity_description: null, estimated_grams: 100, confidence: null, food: null },
+              candidates: [], food: null, grams: 100, include: true, replacing: true, editing: false, edited: false,
             }])}>+ Add missing item</button>
           </div>
           <ul className="space-y-3">
@@ -226,15 +234,15 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
                       </div>
                       {r.replacing ? (
                         <div className="space-y-1">
-                          <FoodSearch onPick={(f) => update(r.key, { food: f, replacing: false, include: true, candidates: [f, ...r.candidates.filter((c) => c.id !== f.id)] })}
+                          <FoodSearch onPick={(f) => update(r.key, { food: f, replacing: false, include: true, edited: false, candidates: [f, ...r.candidates.filter((c) => c.id !== f.id)] })}
                             placeholder={`Search a match for “${r.detected.name}”`} />
                           {r.food && <button className="text-xs text-stone-500 hover:text-stone-800" onClick={() => update(r.key, { replacing: false })}>Cancel</button>}
                         </div>
                       ) : (
                         <div className="flex flex-wrap items-center gap-2">
                           <select className="input w-auto max-w-full flex-1" value={r.food?.id ?? ""}
-                            onChange={(e) => update(r.key, { food: r.candidates.find((c) => c.id === e.target.value) ?? null })}>
-                            {r.candidates.map((c) => <option key={c.id} value={c.id}>{c.name} — {fmt(c.calories)} kcal/100g</option>)}
+                            onChange={(e) => update(r.key, { food: r.candidates.find((c) => c.id === e.target.value) ?? null, edited: false })}>
+                            {r.candidates.map((c) => <option key={c.id} value={c.id}>{c.name} — {fmt(c.calories)} kcal/100 {c.unit}</option>)}
                           </select>
                           <button className="btn-ghost px-2 text-xs" onClick={() => update(r.key, { replacing: true })}>Search other</button>
                         </div>
@@ -245,7 +253,9 @@ function PhotoLog({ date, meal, onLogged }: { date: string; meal: Meal; onLogged
                             onChange={(e) => update(r.key, { grams: Math.max(0, Number(e.target.value)) })} /> g
                         </label>
                         {m && <MacroPills m={m} compact noFiber={r.food?.fiber == null} />}
+                        {m && <button className="text-xs font-medium text-brand-700 hover:underline" onClick={() => update(r.key, { editing: !r.editing })}>{r.editing ? "Done" : "Edit values"}</button>}
                       </div>
+                      {r.editing && r.food && <NutrientFields food={r.food} grams={r.grams} onChange={(f) => update(r.key, { food: f, edited: true })} />}
                     </div>
                   </div>
                 </li>

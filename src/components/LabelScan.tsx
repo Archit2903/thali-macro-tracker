@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { Meal, MacrosN } from "../lib/nutrition";
 import { fmt } from "../lib/nutrition";
 import type { LabelReading } from "../lib/api";
-import { addLogs, readLabel } from "../lib/api";
+import { addLogs, readLabel, saveLabelFood } from "../lib/api";
 import { fileToJpegBase64 } from "../lib/image";
+import PhotoButtons from "./PhotoButtons";
 import { ErrorNote, MacroPills, Spinner } from "./ui";
 
 type Key = "calories" | "protein" | "carbs" | "fat" | "fiber";
@@ -22,7 +23,6 @@ const toStr = (n: number | null | undefined) => (n == null ? "" : String(Math.ro
 
 /** Scan a packaged-food nutrition label: Gemini only reads the numbers; the user checks them and enters how much they ate. */
 export default function LabelScan({ date, meal, onLogged }: { date: string; meal: Meal; onLogged: (m: string) => void }) {
-  const fileRef = useRef<HTMLInputElement>(null);
   const [stage, setStage] = useState<"idle" | "reading" | "form">("idle");
   const [elapsed, setElapsed] = useState(0);
   const [preview, setPreview] = useState<string | null>(null);
@@ -79,8 +79,6 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
     } catch (e) {
       setStage("idle");
       setError((e as Error).message);
-    } finally {
-      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
@@ -98,7 +96,7 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
     fiber: v("fiber") == null ? null : v("fiber")! * k,
   };
   const invalid = FIELDS.some(([key]) => { const n = num(per100[key]); return n != null && (!Number.isFinite(n) || n < 0); });
-  const canLog = !saving && !invalid && name.trim() !== "" && v("calories") != null && amount > 0;
+  const canLog = !saving && !invalid && v("calories") != null && amount > 0;
   const qtyLabel = qtyMode === "servings" && size
     ? `${fmt(q, 2)} serving${q === 1 ? "" : "s"} (${fmt(amount)} ${unit})`
     : `${fmt(amount)} ${unit}`;
@@ -106,12 +104,21 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
   const log = async () => {
     setSaving(true); setError(null);
     try {
+      const title = name.trim();
+      // A named label joins the food library; without a name it is only logged.
+      const foodId = title ? await saveLabelFood({
+        name: title, unit,
+        calories: v("calories")!, protein: v("protein") ?? 0, carbs: v("carbs") ?? 0, fat: v("fat") ?? 0, fiber: v("fiber"),
+        servings: size
+          ? [{ id: "s1", label: `1 serving (${fmt(size, 1)} ${unit})`, amount: size }]
+          : [{ id: "s1", label: `${fmt(amount, 1)} ${unit}`, amount }],
+      }) : null;
       await addLogs([{
-        log_date: date, meal, source: "label", food_id: null,
-        name: name.trim(), grams: Math.round(amount * 10) / 10, quantity_label: qtyLabel,
+        log_date: date, meal, source: "label", food_id: foodId,
+        name: title || "Packaged food", grams: Math.round(amount * 10) / 10, quantity_label: qtyLabel,
         calories: eaten.calories, protein: eaten.protein, carbs: eaten.carbs, fat: eaten.fat, fiber: eaten.fiber,
       }]);
-      onLogged(`Logged ${name.trim()} — ${qtyLabel}, ${fmt(eaten.calories)} kcal`);
+      onLogged(title ? `Logged and saved ${title} (${fmt(eaten.calories)} kcal)` : `Logged packaged food (${fmt(eaten.calories)} kcal)`);
       reset();
     } catch (e) {
       setError((e as Error).message);
@@ -126,21 +133,21 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
   if (stage !== "form") {
     return (
       <div className="card space-y-3 p-5">
-        <input ref={fileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => onFile(e.target.files?.[0])} />
         {stage === "reading" ? (
           <div className="flex flex-col items-center gap-3 py-6">
             {preview && <img src={preview} alt="Label" className="max-h-56 rounded-xl object-contain ring-1 ring-stone-200" />}
             <div className="flex items-center gap-2 text-sm font-medium text-stone-700"><Spinner className="text-brand-600" /> Reading the label… {elapsed}s</div>
-            {elapsed >= 15 && <span className="text-xs text-stone-500">Gemini is busy — retrying with a backup model…</span>}
+            {elapsed >= 15 && <span className="text-xs text-stone-500">Gemini is busy — also asking a backup model…</span>}
           </div>
         ) : (
           <>
-            <button onClick={() => fileRef.current?.click()}
-              className="pressable flex w-full flex-col items-center gap-2 rounded-[1.1rem] bg-violet-50 px-4 py-10 text-stone-600 ring-1 ring-violet-100 ring-inset hover:bg-violet-100/60">
+            <div onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); onFile(e.dataTransfer.files?.[0]); }}
+              className="flex w-full flex-col items-center gap-2 rounded-[1.1rem] bg-violet-50 px-4 py-8 text-stone-600 ring-1 ring-violet-100 ring-inset">
               <span className="grid h-14 w-14 place-items-center rounded-full bg-white text-3xl shadow-sm">🏷️</span>
-              <span className="text-[0.9375rem] font-semibold text-stone-900">Snap or upload a nutrition label</span>
+              <span className="text-[0.9375rem] font-semibold text-stone-900">Add a photo of the nutrition label</span>
               <span className="text-center text-xs text-stone-500">Gemini reads the numbers off the "Nutritional information" table — you check them and enter how much you had.</span>
-            </button>
+              <div className="mt-3 w-full max-w-sm"><PhotoButtons onFile={onFile} /></div>
+            </div>
             <ErrorNote error={error} />
             <button className="text-sm text-brand-700 underline-offset-2 hover:underline" onClick={() => fill(null)}>
               No photo? Enter label values by hand
@@ -159,6 +166,7 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
           <label className="block text-xs font-medium text-stone-500">Product name
             <input className="input mt-1 w-full" value={name} placeholder="e.g. Amul High Protein Milk" onChange={(e) => setName(e.target.value)} />
           </label>
+          <p className="text-xs text-stone-500">{name.trim() ? "Saved under this name, so next time you can just search for it." : "Optional. Add a name to save this product for next time."}</p>
           {warning && <div className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">⚠️ {warning}</div>}
         </div>
       </div>
@@ -188,14 +196,14 @@ export default function LabelScan({ date, meal, onLogged }: { date: string; meal
       <div className="space-y-3 rounded-2xl bg-stone-50 p-4">
         <div className="flex flex-wrap items-end gap-3">
           <label className="block text-xs font-medium text-stone-500">Serving size ({unit})
-            <input className="input mt-1 max-w-28" inputMode="decimal" value={servingSize} placeholder="optional"
+            <input className="input mt-1 block max-w-28" inputMode="decimal" value={servingSize} placeholder="optional"
               onChange={(e) => { setServingSize(e.target.value); if (!(Number(e.target.value) > 0)) setQtyMode("amount"); }} />
           </label>
           {servingDesc && <span className="pb-2 text-xs text-stone-500">Label: {servingDesc}</span>}
         </div>
         <div className="flex flex-wrap items-end gap-3">
           <label className="block text-xs font-medium text-stone-500">How much did you have?
-            <input className="input mt-1 max-w-28" inputMode="decimal" value={qty} onChange={(e) => setQty(e.target.value)} />
+            <input className="input mt-1 block max-w-28" inputMode="decimal" value={qty} onChange={(e) => setQty(e.target.value)} />
           </label>
           <div className="inline-flex rounded-[0.7rem] bg-stone-200/70 p-[3px]">
             <button onClick={() => { if (qtyMode !== "amount") { setQtyMode("amount"); setQty(String(Math.round(amount) || 100)); } }}

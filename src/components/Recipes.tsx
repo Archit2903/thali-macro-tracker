@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import type { Food, Meal } from "../lib/nutrition";
 import { fmt, forGrams, guessMeal, prettyDate, scale, sum } from "../lib/nutrition";
 import type { RecipeSummary } from "../lib/api";
@@ -13,6 +13,7 @@ export default function Recipes({ date, onLogged }: { date: string; onLogged: ()
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id?: string; name: string; portions: number; ings: Ing[] } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number>(undefined);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -34,7 +35,7 @@ export default function Recipes({ date, onLogged }: { date: string; onLogged: ()
     try { await deleteRecipe(r.recipe_id); load(); } catch (e) { setError((e as Error).message); }
   }
 
-  const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3000); };
+  const flash = (m: string) => { setToast(m); window.clearTimeout(toastTimer.current); toastTimer.current = window.setTimeout(() => setToast(null), 3000); };
 
   if (editing) {
     return (
@@ -175,7 +176,7 @@ function RecipeEditor({ initial, onCancel, onSaved }: {
           </div>
           <div>
             <label className="label">Add ingredients (raw quantities)</label>
-            <FoodSearch onPick={add} placeholder="Search ingredient — e.g. rajma, onion, ghee, basmati rice" />
+            <FoodSearch ingredient onPick={add} placeholder="Search ingredient — e.g. rajma, onion, ghee, basmati rice" />
           </div>
           {ings.length === 0 ? (
             <p className="rounded-2xl bg-stone-50 p-6 text-center text-[0.9375rem] text-stone-500">No ingredients yet — search above to add the first one.</p>
@@ -193,7 +194,7 @@ function RecipeEditor({ initial, onCancel, onSaved }: {
                     <div className="flex items-center gap-1">
                       <input type="number" min={1} step={5} className="input w-24" value={i.grams}
                         onChange={(e) => setIngs((xs) => xs.map((x) => (x.key === i.key ? { ...x, grams: Math.max(0, Number(e.target.value)) } : x)))} />
-                      <span className="text-sm text-stone-500">g</span>
+                      <span className="text-sm text-stone-500">{i.food.unit}</span>
                     </div>
                     {i.food.servings?.length > 0 && (
                       <select className="input w-auto text-xs" value="" onChange={(e) => {
@@ -227,7 +228,7 @@ function RecipeEditor({ initial, onCancel, onSaved }: {
               <div className="rounded-xl bg-violet-50 p-2"><div className="font-semibold text-fiber">{fmt(per.fiber, 1)}g</div><div className="text-xs text-stone-500">Fiber</div></div>
             </div>
             {noFiberCount > 0 && (
-              <p className="mt-2 text-xs text-stone-400">Fiber excludes {noFiberCount} ingredient{noFiberCount > 1 ? "s" : ""} with no fiber value in the database.</p>
+              <p className="mt-2 text-xs text-stone-400">Fiber excludes {noFiberCount} ingredient{noFiberCount > 1 ? "s" : ""} with no fiber value.</p>
             )}
           </div>
           <ErrorNote error={error} />
